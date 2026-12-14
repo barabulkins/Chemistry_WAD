@@ -1,22 +1,15 @@
-import { Test, TestingModule } from '@nestjs/testing';
+import type { Response } from 'express';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 
 describe('AppController', () => {
-  let appController: AppController;
+  it('redirects the root URL to the technical samples page', () => {
+    const controller = new AppController(new AppService());
+    const redirect = jest.fn();
+    const response = { redirect } as unknown as Response;
 
-  beforeEach(async () => {
-    const app: TestingModule = await Test.createTestingModule({
-      controllers: [AppController],
-      providers: [AppService],
-    }).compile();
+    controller.getHello(response);
 
-    appController = app.get<AppController>(AppController);
-  });
-
-  describe('root', () => {
-    it('should return "Hello World!"', () => {
-      expect(appController.getHello()).toBe('Hello World!');
-    });
+    expect(redirect).toHaveBeenCalledWith('/technical-samples');
   });
 });

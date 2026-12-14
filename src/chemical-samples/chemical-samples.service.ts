@@ -2,18 +2,27 @@ import {
   Injectable,
   BadRequestException,
   NotFoundException,
+  OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, EntityManager, In } from 'typeorm';
 import { Client as MinioClient } from 'minio';
 import { v4 as uuidv4 } from 'uuid';
 import * as path from 'path';
 import { ChemicalSample } from './entities/chemical-sample.entity';
 import { SampleLike } from './entities/sample-like.entity';
 import { User } from './entities/user.entity';
+import { FeedRedisService } from './feed-redis.service';
+
+export const MAX_SAMPLES_LIMIT = 50;
+const SAMPLE_INDEXES = [
+  ['idx_samples_status_gas_volume_id', 'ON chemical_samples (status, gas_volume, id)'],
+  ['idx_samples_status_id', 'ON chemical_samples (status, id)'],
+  ['idx_samples_title_trgm', 'ON chemical_samples USING gin (title gin_trgm_ops)'],
+] as const;
 
 @Injectable()
-export class ChemicalSamplesService {
+export class ChemicalSamplesService implements OnModuleInit {
   private readonly minio: MinioClient;
   private readonly bucket = 'chemistry1';
 
@@ -25,6 +34,7 @@ export class ChemicalSamplesService {
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
     private readonly dataSource: DataSource,
+    private readonly feedRedis: FeedRedisService,
   ) {
     this.minio = new MinioClient({
       endPoint: '127.0.0.1',
@@ -35,55 +45,180 @@ export class ChemicalSamplesService {
     });
   }
 
-  // ─── GET: Список опубликованных с опциональной фильтрацией ───
-  // Доступен БЕЗ авторизации (гость). Если передан userId, рассчитываются признаки 0/1.
-  async findAll(currentUserId?: number, gasVolume?: number) {
-    const qb = this.sampleRepo
-      .createQueryBuilder('s')
-      .leftJoinAndSelect('s.likes', 'l')
-      .where('s.status = :status', { status: 'published' });
-
-    if (gasVolume !== undefined && gasVolume !== null && !isNaN(gasVolume)) {
-      qb.andWhere('s.gas_volume = :vol', { vol: gasVolume });
+  async onModuleInit(): Promise<void> {
+    try {
+      await this.setIndexEnabled(true);
+    } catch (err: any) {
+      console.warn('[IndexInit] Failed to ensure indexes:', err.message);
     }
-
-    qb.orderBy('s.id', 'ASC');
-    const entities = await qb.getMany();
-
-    return entities.map((e) => this.serializeSample(e, currentUserId));
   }
 
-  // ─── GET: Лента (только published, по одной карточке) ───
-  // Доступен БЕЗ авторизации (гость) с закольцовыванием
-  async findFeed(currentUserId?: number, id?: number, next?: boolean) {
-    const qb = this.sampleRepo
-      .createQueryBuilder('s')
-      .leftJoinAndSelect('s.likes', 'l')
-      .where('s.status = :status', { status: 'published' })
-      .orderBy('s.id', 'ASC')
-      .limit(1);
+  async getIndexStatus(manager: EntityManager = this.dataSource.manager) {
+    const rows: Array<{ indexname: string }> = await manager.query(
+      `SELECT indexname FROM pg_indexes
+       WHERE schemaname = current_schema()
+         AND tablename = 'chemical_samples'
+         AND indexname = ANY($1::text[])
+       ORDER BY indexname`,
+      [SAMPLE_INDEXES.map(([name]) => name)],
+    );
+    return {
+      indexEnabled: rows.length === SAMPLE_INDEXES.length,
+      indexes: rows.map(({ indexname }) => indexname),
+    };
+  }
 
-    if (id && next) {
-      qb.andWhere('s.id > :id', { id });
-    } else if (id && !next) {
-      qb.andWhere('s.id = :id', { id });
+  async setIndexEnabled(enabled?: boolean) {
+    if (enabled !== undefined && typeof enabled !== 'boolean') {
+      throw new BadRequestException('enabled должен быть логическим значением');
     }
 
-    let entities = await qb.getMany();
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query("SELECT pg_advisory_xact_lock(hashtext('chemlab.sample-indexes'))");
+      const current = await this.getIndexStatus(manager);
+      const target = enabled ?? !current.indexEnabled;
 
-    // Закольцовывание: если дошли до конца списка — отдаем первую запись
-    if (entities.length === 0 && id && next) {
-      entities = await this.sampleRepo
-        .createQueryBuilder('s')
-        .leftJoinAndSelect('s.likes', 'l')
-        .where('s.status = :status', { status: 'published' })
-        .orderBy('s.id', 'ASC')
-        .limit(1)
-        .getMany();
+      if (target) {
+        await manager.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+        for (const [name, definition] of SAMPLE_INDEXES) {
+          await manager.query(`CREATE INDEX IF NOT EXISTS ${name} ${definition}`);
+        }
+        await manager.query('ANALYZE chemical_samples');
+      } else {
+        for (const [name] of SAMPLE_INDEXES) {
+          await manager.query(`DROP INDEX IF EXISTS ${name}`);
+        }
+      }
+
+      const updated = await this.getIndexStatus(manager);
+      return {
+        ...updated,
+        message: updated.indexEnabled ? 'Индексы БД включены' : 'Индексы БД отключены',
+      };
+    });
+  }
+
+  // ─── GET: Пагинированный список опубликованных с ограничением количества ───
+  async findAll(
+    currentUserId?: number,
+    gasVolume?: number,
+    search?: string,
+    page = 1,
+    limit = 12,
+  ) {
+    const safeLimit = Math.min(Math.max(1, Math.floor(Number(limit) || 12)), MAX_SAMPLES_LIMIT);
+    const safePage = Math.max(1, Math.floor(Number(page) || 1));
+    const offset = (safePage - 1) * safeLimit;
+
+    const conditions: string[] = [`status = 'published'`];
+    const params: any[] = [];
+    if (gasVolume !== undefined && gasVolume !== null && !isNaN(gasVolume)) {
+      params.push(gasVolume);
+      conditions.push(`gas_volume = $${params.length}`);
+    }
+    if (search && search.trim() !== '') {
+      params.push(`%${search.trim()}%`);
+      conditions.push(`title ILIKE $${params.length}`);
+    }
+    const whereSql = conditions.join(' AND ');
+
+    const t0 = performance.now();
+    const countRows = await this.dataSource.query(
+      `SELECT COUNT(*)::int AS cnt FROM chemical_samples WHERE ${whereSql}`,
+      params,
+    );
+    const total = Number(countRows?.[0]?.cnt || 0);
+    const dataParams = [...params, safeLimit, offset];
+    const rows: ChemicalSample[] = await this.dataSource.query(
+      `SELECT * FROM chemical_samples WHERE ${whereSql} ORDER BY id ASC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      dataParams,
+    );
+    const queryTimeMs = Number((performance.now() - t0).toFixed(2));
+
+    const ids = rows.map((r) => r.id);
+    const likes = ids.length > 0 ? await this.likeRepo.find({ where: { sample_id: In(ids) } }) : [];
+    const likesMap = new Map<number, SampleLike[]>();
+    for (const like of likes) {
+      const list = likesMap.get(like.sample_id) || [];
+      list.push(like);
+      likesMap.set(like.sample_id, list);
     }
 
-    if (entities.length === 0) return null;
-    return this.serializeSample(entities[0], currentUserId);
+    const items = rows.map((row) => {
+      row.likes = likesMap.get(row.id) || [];
+      return this.serializeSample(row, currentUserId);
+    });
+    const { indexEnabled } = await this.getIndexStatus();
+    return {
+      items,
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+      queryTimeMs,
+      indexEnabled,
+    };
+  }
+
+  // ─── GET: Лента в Redis (100 случайных неповторяющихся карточек на сессию) ───
+  async findFeed(
+    currentUserId?: number,
+    sessionKey?: string,
+    id?: number,
+    next?: boolean,
+  ) {
+    const sessionType = currentUserId ? 'user' : 'guest';
+    const effectiveKey = currentUserId
+      ? `user:${currentUserId}`
+      : `guest:${sessionKey || 'anon'}`;
+
+    if (id && !next) {
+      const feedState = await this.feedRedis.getOrAdvanceFeed(effectiveKey, sessionType, false);
+      const sample = await this.sampleRepo.findOne({
+        where: { id, status: 'published' },
+        relations: { likes: true },
+      });
+      if (sample) {
+        return {
+          ...this.serializeSample(sample, currentUserId),
+          feed_position: feedState?.position ?? 1,
+          feed_total: feedState?.total ?? 100,
+          feed_batch: feedState?.batch ?? 1,
+          feed_key: feedState?.feedKey,
+        };
+      }
+    }
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const feedRes = await this.feedRedis.getOrAdvanceFeed(
+        effectiveKey,
+        sessionType,
+        Boolean(next) || attempt > 0,
+      );
+      if (!feedRes) return null;
+
+      const sample = await this.sampleRepo.findOne({
+        where: { id: feedRes.sampleId, status: 'published' },
+        relations: { likes: true },
+      });
+      if (sample) {
+        return {
+          ...this.serializeSample(sample, currentUserId),
+          feed_position: feedRes.position,
+          feed_total: feedRes.total,
+          feed_batch: feedRes.batch,
+          feed_key: feedRes.feedKey,
+        };
+      }
+    }
+    return null;
+  }
+
+  async getFeedBatch(currentUserId?: number, sessionKey?: string) {
+    const effectiveKey = currentUserId
+      ? `user:${currentUserId}`
+      : `guest:${sessionKey || 'anon'}`;
+    return this.feedRedis.getBatchDetails(effectiveKey);
   }
 
   // ─── GET: Один опубликованный образец по ID ───
@@ -238,7 +373,6 @@ export class ChemicalSamplesService {
       const fetched = await queryRunner.query(`FETCH NEXT FROM delete_cursor`);
       if (!fetched || fetched.length === 0) {
         await queryRunner.query(`CLOSE delete_cursor`);
-        await queryRunner.rollbackTransaction();
         throw new NotFoundException(
           'Образец не найден, уже удалён или принадлежит другому создателю',
         );
@@ -301,7 +435,7 @@ export class ChemicalSamplesService {
     if (gasVolume !== undefined && gasVolume !== null) {
       qb.andWhere('s.gas_volume = :vol', { vol: gasVolume });
     }
-    qb.orderBy('s.id', 'ASC');
+    qb.orderBy('s.id', 'ASC').limit(MAX_SAMPLES_LIMIT);
     const entities = await qb.getMany();
 
     return entities.map((e) => ({
@@ -317,7 +451,7 @@ export class ChemicalSamplesService {
   }
 
   async findOneForFeed(id?: number, next?: boolean) {
-    return this.findFeed(undefined, id, next);
+    return this.findFeed(undefined, 'ssr', id, next);
   }
 
   async createDraftFrontend(userId: number, title: string) {

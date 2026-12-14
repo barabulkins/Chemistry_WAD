@@ -21,6 +21,10 @@ export class ChemicalSample {
   @Column({ type: 'text', nullable: true })
   description: string;
 
+  // Сохраняет существующий столбец при синхронизации старой БД.
+  @Column({ type: 'varchar', length: 120, nullable: true, select: false })
+  description_en: string;
+
   @Column({ type: 'varchar', length: 20, default: 'draft' })
   status: string;
 

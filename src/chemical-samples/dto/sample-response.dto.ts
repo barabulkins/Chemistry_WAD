@@ -45,6 +45,52 @@ export class SampleResponseDto {
     example: 0,
   })
   is_liked: number;
+
+  @ApiPropertyOptional({ description: 'Порядковый номер карточки в текущей ленте Redis (1..100)', example: 1 })
+  feed_position?: number;
+
+  @ApiPropertyOptional({ description: 'Количество карточек в текущем наборе ленты Redis', example: 100 })
+  feed_total?: number;
+
+  @ApiPropertyOptional({ description: 'Номер партии ленты (увеличивается каждые 100 карточек)', example: 1 })
+  feed_batch?: number;
+
+  @ApiPropertyOptional({ description: 'Ключ набора ленты в Redis', example: 'feed:guest:abc' })
+  feed_key?: string;
+}
+
+export class PaginatedSamplesResponseDto {
+  @ApiProperty({ type: [SampleResponseDto] })
+  items: SampleResponseDto[];
+
+  @ApiProperty({ example: 200006 })
+  total: number;
+
+  @ApiProperty({ example: 1 })
+  page: number;
+
+  @ApiProperty({ example: 12 })
+  limit: number;
+
+  @ApiProperty({ example: 16668 })
+  totalPages: number;
+
+  @ApiProperty({ example: 1.25 })
+  queryTimeMs: number;
+
+  @ApiProperty({ example: true })
+  indexEnabled: boolean;
+}
+
+export class IndexStatusResponseDto {
+  @ApiProperty({ example: true })
+  indexEnabled: boolean;
+
+  @ApiProperty({ type: [String] })
+  indexes: string[];
+
+  @ApiPropertyOptional()
+  message?: string;
 }
 
 export class DeleteSampleResponseDto {

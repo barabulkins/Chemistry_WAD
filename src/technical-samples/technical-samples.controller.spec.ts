@@ -1,18 +1,12 @@
-import { Test, TestingModule } from '@nestjs/testing';
-import { SamplesController } from './samples.controller';
+import { TechnicalSamplesController } from './technical-samples.controller';
 
-describe('SamplesController', () => {
-  let controller: SamplesController;
+describe('TechnicalSamplesController', () => {
+  it('filters the technical samples by gas volume', () => {
+    const controller = new TechnicalSamplesController();
 
-  beforeEach(async () => {
-    const module: TestingModule = await Test.createTestingModule({
-      controllers: [SamplesController],
-    }).compile();
+    const result = controller.getAll('45');
 
-    controller = module.get<SamplesController>(SamplesController);
-  });
-
-  it('should be defined', () => {
-    expect(controller).toBeDefined();
+    expect(result.samples).toHaveLength(1);
+    expect(result.samples[0]).toMatchObject({ title: 'Известняк', gas_volume: 45 });
   });
 });

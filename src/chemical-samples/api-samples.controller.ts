@@ -13,7 +13,10 @@ import {
   HttpCode,
   BadRequestException,
   UseGuards,
+  Req,
+  Res,
 } from '@nestjs/common';
+import type { Request, Response } from 'express';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import {
   ApiTags,
@@ -40,6 +43,8 @@ import {
 } from './dto/toggle-like.dto';
 import {
   SampleResponseDto,
+  PaginatedSamplesResponseDto,
+  IndexStatusResponseDto,
   DeleteSampleResponseDto,
 } from './dto/sample-response.dto';
 
@@ -55,67 +60,103 @@ export class ApiSamplesController {
   @Get()
   @ApiTags('Публичные методы (Чтение — без авторизации)')
   @ApiOperation({
-    summary: 'GET получение всех услуг (каталог опубликованных образцов)',
-    description:
-      'Получение всех услуг (химических образцов) аналитической лаборатории. Доступно всем посетителям без авторизации. Если пользователь авторизован, признаки is_creator и is_liked вычисляются для него; для гостя возвращаются нули (0).',
+    summary: 'GET получение услуг с пагинацией, фильтрацией и ограничением количества (max 50)',
   })
-  @ApiQuery({
-    name: 'gas_volume',
-    required: false,
-    type: Number,
-    description: 'Фильтрация по объёму выделившегося газа (мл)',
-    example: 45,
-  })
-  @ApiResponse({
-    status: 200,
-    description: 'Список опубликованных образцов',
-    type: [SampleResponseDto],
-  })
+  @ApiQuery({ name: 'gas_volume', required: false, type: Number })
+  @ApiQuery({ name: 'search', required: false, type: String })
+  @ApiQuery({ name: 'page', required: false, type: Number, example: 1 })
+  @ApiQuery({ name: 'limit', required: false, type: Number, example: 12 })
+  @ApiResponse({ status: 200, type: PaginatedSamplesResponseDto })
   async getAll(
     @OptionalUserId() userId?: number,
     @Query('gas_volume') gasVolume?: string,
-  ): Promise<SampleResponseDto[]> {
+    @Query('search') search?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ): Promise<PaginatedSamplesResponseDto> {
     const vol =
       gasVolume && gasVolume.trim() !== '' ? Number(gasVolume) : undefined;
-    return this.service.findAll(userId, vol);
+    const result = await this.service.findAll(
+      userId,
+      vol,
+      search,
+      page ? Number(page) : 1,
+      limit ? Number(limit) : 12,
+    );
+    res?.setHeader('X-Query-Time-Ms', String(result.queryTimeMs));
+    res?.setHeader('X-Index-Enabled', String(result.indexEnabled));
+    return result;
   }
 
-  // 2. GET /api/samples/feed  — лента (только опубликованные)
+  @Get('index-status')
+  @ApiTags('Публичные методы (Чтение — без авторизации)')
+  @ApiOperation({ summary: 'Текущий статус индексов PostgreSQL' })
+  @ApiResponse({ status: 200, type: IndexStatusResponseDto })
+  async getIndexStatus(): Promise<IndexStatusResponseDto> {
+    return this.service.getIndexStatus();
+  }
+
+  @Post('index-toggle')
+  @HttpCode(200)
+  @ApiTags('Диагностика ЛР-8')
+  @ApiOperation({ summary: 'Включить или отключить индексы PostgreSQL для замера времени запроса' })
+  @ApiBody({
+    required: false,
+    schema: {
+      type: 'object',
+      properties: { enabled: { type: 'boolean', example: true } },
+    },
+  })
+  @ApiResponse({ status: 200, type: IndexStatusResponseDto })
+  async toggleIndex(
+    @Body('enabled') enabled?: boolean,
+  ): Promise<IndexStatusResponseDto> {
+    return this.service.setIndexEnabled(enabled);
+  }
+
+  @Get('feed/batch')
+  @ApiTags('Публичные методы (Чтение — без авторизации)')
+  @ApiOperation({
+    summary: 'Текущий набор 100 карточек ленты в Redis с порядковыми номерами',
+  })
+  async getFeedBatch(
+    @OptionalUserId() userId?: number,
+    @Req() req?: Request,
+  ) {
+    if (!userId && req?.session && !req.session.guestFeedId) {
+      req.session.guestFeedId = req.sessionID;
+    }
+    return this.service.getFeedBatch(userId, req?.session?.guestFeedId);
+  }
+
+  // 2. GET /api/samples/feed  — лента в Redis (100 карточек на сессию)
   @Get(['feed', 'feed/:id'])
   @ApiTags('Публичные методы (Чтение — без авторизации)')
   @ApiOperation({
-    summary: 'Лента опубликованных образцов (по одной карточке)',
-    description:
-      'Режим постраничного просмотра карточек ленты с закольцовыванием. Без параметров возвращает первый образец. С параметрами ?id=X&next=true возвращает следующий. Доступно без авторизации.',
+    summary: 'Лента опубликованных образцов из Redis (набор 100 случайных карточек на сессию)',
   })
-  @ApiQuery({
-    name: 'id',
-    required: false,
-    type: Number,
-    description: 'ID текущего образца для отсчета',
-    example: 1,
-  })
-  @ApiQuery({
-    name: 'next',
-    required: false,
-    type: String,
-    description: 'Флаг "true" для перехода к следующей карточке ленты',
-    example: 'true',
-  })
-  @ApiResponse({
-    status: 200,
-    description: 'Данные карточки образца',
-    type: SampleResponseDto,
-  })
+  @ApiQuery({ name: 'id', required: false, type: Number, example: 1 })
+  @ApiQuery({ name: 'next', required: false, type: String, example: 'true' })
+  @ApiResponse({ status: 200, description: 'Данные карточки образца', type: SampleResponseDto })
   async getFeed(
     @OptionalUserId() userId?: number,
+    @Req() req?: Request,
     @Param('id') paramId?: string,
     @Query('id') queryId?: string,
     @Query('next') next?: string,
   ): Promise<SampleResponseDto | null> {
+    if (!userId && req?.session && !req.session.guestFeedId) {
+      req.session.guestFeedId = req.sessionID;
+    }
     const rawId = queryId || paramId;
     const id = rawId && !isNaN(Number(rawId)) ? Number(rawId) : undefined;
-    return this.service.findFeed(userId, id, next === 'true');
+    return this.service.findFeed(
+      userId,
+      req?.session?.guestFeedId,
+      id,
+      next === 'true',
+    );
   }
 
   // 3. GET /api/samples/draft  — черновик текущего пользователя

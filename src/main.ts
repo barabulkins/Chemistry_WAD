@@ -2,6 +2,7 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { join } from 'path';
+import * as os from 'os';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import cookieParser from 'cookie-parser';
 import session from 'express-session';
@@ -33,6 +34,9 @@ async function bootstrap() {
   try {
     const redisClient = createClient({
       url: process.env.REDIS_URL || 'redis://localhost:6379',
+      socket: {
+        reconnectStrategy: false,
+      },
     });
     redisClient.on('error', (err) => console.warn('Redis error:', err.message));
     await redisClient.connect();
@@ -110,8 +114,20 @@ async function bootstrap() {
   httpAdapter.get('/swagger', (req: any, res: any) => res.redirect('/api/docs'));
 
   const port = process.env.PORT ?? 3000;
-  await app.listen(port);
+  await app.listen(port, '0.0.0.0');
+  const interfaces = os.networkInterfaces();
+  const lanIps: string[] = [];
+  for (const name of Object.keys(interfaces)) {
+    for (const net of interfaces[name] || []) {
+      if (net.family === 'IPv4' && !net.internal) {
+        lanIps.push(net.address);
+      }
+    }
+  }
+  const primaryLanIp = lanIps.find((ip) => ip.startsWith('192.168.1.')) || lanIps.find((ip) => ip.startsWith('192.168.')) || lanIps[0] || '127.0.0.1';
   console.log(`Server started on http://localhost:${port}`);
-  console.log(`Swagger UI is available at http://localhost:${port}/api/docs`);
+  console.log(`Server LAN IP address: http://${primaryLanIp}:${port}`);
+  console.log(`API endpoint (LAN): http://${primaryLanIp}:${port}/api/samples`);
+  console.log(`Swagger UI is available at http://${primaryLanIp}:${port}/api/docs`);
 }
 bootstrap();
